@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Speech avatar demo</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        line-height: 1.45;
+      }
+      body {
+        margin: 0 auto;
+        max-width: 880px;
+        padding: 1.5rem 1.25rem 3rem;
+      }
+      h1 {
+        font-size: 1.35rem;
+        font-weight: 650;
+        margin: 0 0 0.35rem;
+      }
+      p.lead {
+        margin: 0 0 1.25rem;
+        opacity: 0.85;
+        max-width: 68ch;
+      }
+      .panel {
+        border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+        border-radius: 12px;
+        padding: 1rem 1.1rem 1.15rem;
+        margin-bottom: 1rem;
+        background: color-mix(in srgb, Canvas 96%, CanvasText 4%);
+      }
+      label {
+        display: block;
+        font-size: 0.85rem;
+        font-weight: 600;
+        margin-bottom: 0.35rem;
+      }
+      textarea {
+        width: 100%;
+        resize: vertical;
+        box-sizing: border-box;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, CanvasText 22%, transparent);
+        padding: 0.55rem 0.65rem;
+        font: inherit;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.6rem;
+        align-items: center;
+        margin-top: 0.75rem;
+      }
+      button {
+        font: inherit;
+        padding: 0.45rem 0.9rem;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, CanvasText 28%, transparent);
+        background: Canvas;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      button.primary {
+        font-weight: 600;
+        border-color: color-mix(in srgb, #2563eb 55%, CanvasText 20%);
+        background: color-mix(in srgb, #2563eb 12%, Canvas);
+      }
+      #status {
+        font-size: 0.8rem;
+        opacity: 0.78;
+        margin: 0.35rem 0 0;
+        min-height: 1.2em;
+      }
+      #avatarHost {
+        max-width: 360px;
+        margin: 0 auto 1rem;
+      }
+      code {
+        font-size: 0.88em;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Robo Saikat test</h1>
+
+    <div id="avatarHost" aria-live="polite"></div>
+
+    <div class="panel">
+      <label for="text">Text</label>
+      <textarea id="text" rows="2">Hi, this is Robo Saikat - it's great to meet you. I'd love to tell you about how I want to help people in San Francisco. Do you have questions I can help answer?</textarea>
+      <div class="row">
+        <button type="button" class="primary" id="speakBtn">Speak with lip sync</button>
+        <button type="button" id="stopBtn" disabled>Stop</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+    </div>
+
+    <script type="module">
+      import { SpeechAvatarAnimator, estimateWordTimingsFromChars } from "../lib/speech-avatar.js";
+
+      const TTS_URL = new URL("/api/tts", window.location.href).href;
+      const TTS_VOICE = "piper_en_US-saikat";
+      const TTS_LANGUAGE = "en-us";
+      const PAUSE_BETWEEN_SENTENCES_MS = 500;
+
+      const WRONG_SERVER_HELP =
+        "POST /api/tts is not available on this origin (often another server on the same port, e.g. " +
+        "python3 -m http.server on IPv6 while tts_avatar_server listens on 127.0.0.1 only). " +
+        "Stop the extra process (check: lsof -nP -iTCP:8765 -sTCP:LISTEN), then open " +
+        "http://127.0.0.1:8765/demo/speech-avatar-demo.html or run only: " +
+        "python3 server/tts_avatar_server.py --port 8765";
+
+      const assetUrl = (name) =>
+        new URL(`../images/saikat/saikat-${name}.svg`, import.meta.url).href;
+
+      const host = document.getElementById("avatarHost");
+      const textEl = document.getElementById("text");
+      const speakBtn = document.getElementById("speakBtn");
+      const stopBtn = document.getElementById("stopBtn");
+      const statusEl = document.getElementById("status");
+      const player = new Audio();
+      player.preload = "metadata";
+
+      const avatar = new SpeechAvatarAnimator(host, {
+        getAssetUrl: assetUrl,
+        idleShape: "smile",
+        transitionMs: 76,
+      });
+      avatar.startIdleBlinking();
+
+      /** @type {Map<string, string>} sentence -> blob object URL */
+      const audioCache = new Map();
+
+      let playGeneration = 0;
+      /** @type {AbortController | null} */
+      let ttsAbort = null;
+
+      /**
+       * Rough sentence split: blank lines, or punctuation (.?!) then whitespace.
+       * @param {string} raw
+       * @returns {string[]}
+       */
+      function splitSentencesHeuristic(raw) {
+        const t = raw.replace(/\r\n/g, "\n").trim();
+        if (!t) return [];
+        const out = [];
+        for (const block of t.split(/\n+/)) {
+          const b = block.trim();
+          if (!b) continue;
+          const pieces = b.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+          if (pieces.length) out.push(...pieces);
+          else out.push(b);
+        }
+        const deduped = out.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean);
+        return deduped.length ? deduped : [t];
+      }
+
+      function cacheKey(sentence) {
+        return sentence.replace(/\s+/g, " ").trim();
+      }
+
+      /** Pronunciation hacks for the TTS engine only (and matching lip-sync string). */
+      function textForTtsApi(raw) {
+        return raw.replace(/\bSaikat\b/gi, "Soy Cat");
+      }
+
+      function revokeCached(url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      async function ensureAudioForSentence(sentence, signal) {
+        const key = cacheKey(sentence);
+        if (!key) throw new Error("empty sentence");
+        const hit = audioCache.get(key);
+        if (hit) return hit;
+
+        const res = await fetch(TTS_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: textForTtsApi(key),
+            voice: TTS_VOICE,
+            language: TTS_LANGUAGE,
+          }),
+          signal,
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 501 || res.status === 405) {
+            throw new Error(WRONG_SERVER_HELP);
+          }
+          throw new Error(payload.error || res.statusText || "TTS request failed");
+        }
+        const b64 = payload.audio_base64;
+        if (!b64) throw new Error("TTS response missing audio_base64");
+
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: payload.mime || "audio/wav" });
+        const url = URL.createObjectURL(blob);
+        audioCache.set(key, url);
+        return url;
+      }
+
+      function waitLoadedMetadata(audio) {
+        if (audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0) {
+          return Promise.resolve();
+        }
+        return new Promise((resolve, reject) => {
+          const ms = 30000;
+          const t = setTimeout(() => {
+            cleanup();
+            reject(new Error("Timed out waiting for audio metadata"));
+          }, ms);
+          function cleanup() {
+            clearTimeout(t);
+            audio.removeEventListener("loadedmetadata", onMeta);
+            audio.removeEventListener("error", onErr);
+          }
+          function onMeta() {
+            cleanup();
+            resolve();
+          }
+          function onErr() {
+            cleanup();
+            reject(audio.error || new Error("Audio failed to load"));
+          }
+          audio.addEventListener("loadedmetadata", onMeta, { once: true });
+          audio.addEventListener("error", onErr, { once: true });
+        });
+      }
+
+      async function waitUntilAudioEnded(audio, generation) {
+        while (!audio.ended) {
+          if (generation !== playGeneration) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      }
+
+      /** Wait up to `ms` unless playback generation changes (Stop) or queue restarts. */
+      async function waitUnlessStopped(ms, generation) {
+        const deadline = performance.now() + ms;
+        while (performance.now() < deadline) {
+          if (generation !== playGeneration) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+
+      async function speakQueue() {
+        playGeneration += 1;
+        const run = playGeneration;
+        ttsAbort?.abort();
+        ttsAbort = new AbortController();
+        const ac = ttsAbort;
+        const sentences = splitSentencesHeuristic(textEl.value);
+        if (!sentences.length) {
+          statusEl.textContent = "Enter some text first.";
+          return;
+        }
+
+        speakBtn.disabled = true;
+        stopBtn.disabled = false;
+        player.pause();
+        statusEl.textContent = "";
+
+        try {
+          for (let i = 0; i < sentences.length; i++) {
+            if (run !== playGeneration) break;
+            const line = sentences[i];
+            statusEl.textContent = `Preparing ${i + 1} / ${sentences.length}…`;
+            const objectUrl = await ensureAudioForSentence(line, ac.signal);
+            if (run !== playGeneration) break;
+
+            player.pause();
+            player.src = objectUrl;
+            player.currentTime = 0;
+            await waitLoadedMetadata(player);
+            if (run !== playGeneration) break;
+            statusEl.textContent = "";
+
+            const timings = estimateWordTimingsFromChars(textForTtsApi(line), player.duration);
+            if (!timings?.length) continue;
+
+            avatar.stopSpeechSync(true);
+            avatar.startSpeechSync(player, timings, { closeMs: 50 });
+            try {
+              await player.play();
+            } catch {
+              avatar.stopSpeechSync(true);
+              throw new Error("Playback was blocked or failed");
+            }
+            await waitUntilAudioEnded(player, run);
+            avatar.stopSpeechSync(true);
+            if (run !== playGeneration) break;
+            if (i < sentences.length - 1) {
+              await waitUnlessStopped(PAUSE_BETWEEN_SENTENCES_MS, run);
+              if (run !== playGeneration) break;
+            }
+          }
+          if (run === playGeneration) statusEl.textContent = "";
+        } catch (e) {
+          if (e?.name !== "AbortError") {
+            statusEl.textContent = String(e?.message || e);
+            console.error(e);
+          }
+          avatar.stopSpeechSync(true);
+        } finally {
+          if (run === playGeneration) {
+            speakBtn.disabled = false;
+            stopBtn.disabled = true;
+            ttsAbort = null;
+          }
+        }
+      }
+
+      speakBtn.addEventListener("click", () => {
+        void speakQueue();
+      });
+
+      stopBtn.addEventListener("click", () => {
+        playGeneration += 1;
+        ttsAbort?.abort();
+        ttsAbort = null;
+        player.pause();
+        avatar.stopSpeechSync(true);
+        speakBtn.disabled = false;
+        stopBtn.disabled = true;
+        statusEl.textContent = "Stopped.";
+      });
+
+      (async function probeTtsServer() {
+        try {
+          const r = await fetch(TTS_URL, { method: "GET" });
+          const j = await r.json().catch(() => null);
+          if (r.ok && j && j.tts_avatar_server === true) return;
+        } catch {
+          /* ignore */
+        }
+        statusEl.textContent = WRONG_SERVER_HELP;
+      })();
+    </script>
+  </body>
+</html>
