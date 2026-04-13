@@ -1,1 +1,4 @@
-moonshine-voice>=0.0.51
+requests
+tqdm
+filelock
+platformdirs
